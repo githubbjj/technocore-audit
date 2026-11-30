@@ -81,6 +81,33 @@ except ImportError as exc:  # pragma: no cover
 
 KEY_PATH = STARTER / "identity.pem"
 PASS_PATH = HERE / "pp.txt"
+DPAPI_PATH = HERE / "pp.dpapi"  # written by protect_passphrase.py; preferred over pp.txt
+
+
+def read_passphrase() -> bytes | None:
+    """pp.dpapi (Windows DPAPI, this user only) if present, else pp.txt's last line."""
+    if DPAPI_PATH.exists() and sys.platform == "win32":
+        import ctypes
+        import ctypes.wintypes as wt
+
+        class Blob(ctypes.Structure):
+            _fields_ = [("cbData", wt.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+        data, ent = DPAPI_PATH.read_bytes(), b"flop-technocore/pp/v1"
+        b_data, b_ent = ctypes.create_string_buffer(data, len(data)), ctypes.create_string_buffer(ent, len(ent))
+        src = Blob(len(data), ctypes.cast(b_data, ctypes.POINTER(ctypes.c_char)))
+        e = Blob(len(ent), ctypes.cast(b_ent, ctypes.POINTER(ctypes.c_char)))
+        out = Blob()
+        if not ctypes.windll.crypt32.CryptUnprotectData(
+                ctypes.byref(src), None, ctypes.byref(e), None, None, 0x1, ctypes.byref(out)):
+            raise OSError(f"could not open {DPAPI_PATH.name} (DPAPI error {ctypes.GetLastError()})")
+        try:
+            return ctypes.string_at(out.pbData, out.cbData)
+        finally:
+            ctypes.windll.kernel32.LocalFree(out.pbData)
+    if PASS_PATH.exists():
+        return PASS_PATH.read_text(encoding="utf-8").strip().splitlines()[-1].strip().encode("utf-8")
+    return None
 
 IDENTITY = HERE / "identity"
 STATE_PATH = IDENTITY / "state.json"
@@ -849,13 +876,17 @@ def main() -> int:
     if not KEY_PATH.exists():
         log(f"identity.pem not found at {KEY_PATH}")
         return 1
-    if not PASS_PATH.exists():
-        log(f"pp.txt not found at {PASS_PATH} — put the passphrase there, one line")
+    try:
+        passphrase = read_passphrase()
+    except OSError as error:
+        log(str(error))
+        return 1
+    if passphrase is None:
+        log(f"no passphrase: neither {DPAPI_PATH.name} nor {PASS_PATH.name} in {HERE}")
         return 1
 
-    passphrase = PASS_PATH.read_text(encoding="utf-8").strip().splitlines()[-1].strip()
     try:
-        key = load_identity(KEY_PATH, passphrase.encode("utf-8"))
+        key = load_identity(KEY_PATH, passphrase)
     except IdentityError as error:
         log(f"could not unlock the key: {error}")
         return 1
